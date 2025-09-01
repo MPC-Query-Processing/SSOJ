@@ -34,7 +34,7 @@ cd bin
 
 `[size]` gives the sample size.
 
-See an example of TPC-H Query 3 with 1M data.
+See an example of sampling `1024` tuples from `line2` query of `bitcoinalpha` dataset.
 ```
 [Terminal 1]              |[Terminal 2]           |[Terminal 3]           
 ./demo 0 line2 1024       |./demo 1 line2 1024    |./demo 2 line2 1024
@@ -54,7 +54,7 @@ comm cost = 441.23
 ...
 ```
 
-And the time(s)/communication(Bytes) costs of server 1 & 2 are:
+And the time(s)/communication(MB) costs of server 1 & 2 are:
 ```
 [Server 1]
 time cost = 3.09995
