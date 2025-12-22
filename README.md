@@ -2,6 +2,8 @@
 
 We provide **SSOJ**: a semi-honest three-party honest majority implementation of "Secure Multi-Party Sampling over Joins" using the [ABY3](https://github.com/ladnir/aby3) framework.
 
+We also provide **SSOJ** using the [MP-SPDZ](https://github.com/MPC-Query-Processing/SSOJ/tree/main/MPDZ-SSOJ) framework.
+
 ## Installation
 
 Please refer to `README-aby3.md` for building dependencies.
