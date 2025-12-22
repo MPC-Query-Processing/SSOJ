@@ -1,0 +1,393 @@
+from Compiler.types import *
+from Compiler.sorting import *
+from Compiler.library import *
+from Compiler import util, oram
+from Compiler import decision_tree
+
+from Compiler.decision_tree import Sort
+
+# program.use_split(3) ### Optimize for semi-honest 3PC
+# program.use_edabit(True) ### Optimize for malicious 3PC
+
+def Reveal(x, str = ""):
+    if (type(x) == Array):
+        reveal_x = [val.reveal() for val in x]
+        print_ln("Revealed %s: %s", str, reveal_x)
+    else:
+        print_ln("Revealed %s:", str)
+        for row in x:
+            print_ln("%s", [val.reveal() for val in row])
+
+class Relation:
+    def __init__(self, nrows, ncols):
+        self.table = program.sint.Matrix(nrows, ncols + 2)
+        self.nrows = nrows
+        self.ncols = ncols
+        self.wid = ncols
+        self.sid = ncols + 1
+    
+    def load_data(self, data):
+        for i in range(self.nrows):
+            for j in range(self.ncols):
+                self.table[i][j] = program.sint(data[i][j])
+            self.table[i][self.wid] = program.sint(1)
+            self.table[i][self.sid] = program.sint(0)
+    
+    def reveal(self, cols = [], str = ""):
+        if cols == []:
+            Reveal(self.table, "relation result " + str)
+        elif cols == [self.wid]:
+            Reveal(self.table.get_column(self.wid), "relation weights " + str)
+        elif cols == [self.sid]:
+            Reveal(self.table.get_column(self.sid), "relation start ids " + str)
+    
+
+    def get_start_id_with_size(self):
+        weights = program.sint.Array(self.nrows)
+        weights.assign_vector(self.table.get_column(self.wid))
+        ps_weights = decision_tree.PrefixSum(weights)
+        for i in range(1, self.nrows):
+            self.table[i][self.sid] = ps_weights[i - 1][0]
+        self.table[0][self.sid] = program.sint(0)
+        return ps_weights[self.nrows - 1].reveal()
+    
+
+    def get_start_id(self, kid):
+        keys = program.sint.Array(self.nrows)
+        keys.assign_vector(self.table.get_column(kid))
+
+        g = program.sint.Array(self.nrows, 1)
+        g[0] = program.sint(1)
+        for i in range(1, self.nrows):
+            g[i] = (self.table[i][kid] != self.table[i-1][kid])
+        
+        weights = program.sint.Array(self.nrows)
+        weights.assign_vector(self.table.get_column(self.wid))
+
+        ps_weights = decision_tree.GroupPrefixSum(g, weights)
+        for i in range(1, self.nrows):
+            self.table[i][self.sid] = (g[i]).if_else(program.sint(0), ps_weights[i-1][0])
+        self.table[0][self.sid] = program.sint(0)
+    
+
+    def update_weight(self, kid, child, ckid):
+        rows = self.nrows + child.nrows
+        temp = program.sint.Matrix(rows, 3)
+
+        # first put relation `child` key and weight
+        for i in range(child.nrows):
+            temp[i][0] = child.table[i][ckid]
+            temp[i][1] = child.table[i][child.wid]
+            temp[i][2] = program.sint(i)
+        # second put relation `self` key and weight
+        for i in range(self.nrows):
+            temp[i + child.nrows][0] = self.table[i][kid]
+            temp[i + child.nrows][1] = program.sint(0)
+            temp[i + child.nrows][2] = program.sint(i + child.nrows)
+
+        # sort by key
+        temp.sort((0,))
+
+        # prefix sum to compute each key appearance
+        g = program.sint.Array(rows, 1)
+        g[0] = program.sint(1)
+        for i in range(1, rows):
+            g[i] = (temp[i][0] != temp[i-1][0])
+        ps_weights = decision_tree.GroupPrefixSum(g, temp.get_column(1))
+        for i in range(0, rows):
+            temp[i][1] = ps_weights[i]
+        
+        # assign prefix sum result to `self.weight'
+        # temp.sort((2,))
+        reveal_ids = types.Array.create_from(temp.get_column(2))
+        reveal_sort(reveal_ids, temp)
+
+        upd_weights = program.sint.Array(self.nrows)
+        for i in range(self.nrows):
+            upd_weights[i] = temp[i + child.nrows][1]
+            self.table[i][self.wid] = self.table[i][self.wid] * upd_weights[i]
+        
+        return upd_weights
+    
+
+    def get_samples(self, selids, selcols):
+        rows = len(selids) + self.nrows        
+        selcols.append(self.sid)
+        cols = len(selcols)
+        temp = program.sint.Matrix(rows, cols + 2)
+
+        # [0, cols - 1] - tuples & sid (for minus); [cols] - sid (for sorting); [cols + 1] - id
+        for i in range(self.nrows):
+            for j in range(len(selcols)):
+                if (i == 0):
+                    temp[i][j] = self.table[i][selcols[j]]
+                else:
+                    temp[i][j] = self.table[i][selcols[j]] - self.table[i-1][selcols[j]]
+            temp[i][cols] = self.table[i][self.sid]
+            temp[i][cols + 1] = program.sint(i)
+        
+        for i in range(len(selids)):
+            for j in range(cols):
+                temp[i + self.nrows][j] = program.sint(0)
+            temp[i + self.nrows][cols] = selids[i]
+            temp[i + self.nrows][cols + 1] = program.sint(i + self.nrows)
+        
+        temp.sort((cols,))
+
+        for j in range(cols):
+            ps_tuples = decision_tree.PrefixSum(temp.get_column(j))
+            for i in range(rows):
+                temp[i][j] = ps_tuples[i]
+        
+        # temp.sort((cols + 1,))
+        reveal_ids = types.Array.create_from(temp.get_column(cols + 1))
+        reveal_sort(reveal_ids, temp)
+        
+        sample = program.sint.Matrix(len(selids), cols - 1)
+        for i in range(len(selids)):
+            for j in range(cols - 1):
+                sample[i][j] = temp[i + self.nrows][j]
+            selids[i] = selids[i] - temp[i + self.nrows][cols - 1]
+
+        return selids, sample
+
+    
+    def get_samples_from_group(self, keys, selids, selcols, kid):
+        rows = len(selids) + self.nrows
+        selcols.append(self.sid)
+        cols = len(selcols)
+        temp = program.sint.Matrix(rows, cols + 2)
+
+        # [0, cols - 1] - tuples & sid (for minus); [cols] - keys | sid (for sorting); [cols + 1] - id
+        for i in range(self.nrows):
+            for j in range(len(selcols)):
+                if (i == 0):
+                    temp[i][j] = self.table[i][selcols[j]]
+                else:
+                    temp[i][j] = self.table[i][selcols[j]] - self.table[i-1][selcols[j]]
+            temp[i][cols] = self.table[i][kid] * program.sint(2**30) + self.table[i][self.sid]
+            temp[i][cols + 1] = program.sint(i)
+        
+        for i in range(len(selids)):
+            for j in range(cols):
+                temp[i + self.nrows][j] = program.sint(0)
+            temp[i + self.nrows][cols] = keys[i] * program.sint(2**30) + selids[i]
+            temp[i + self.nrows][cols + 1] = program.sint(i + self.nrows)
+        
+        temp.sort((cols, ))
+
+        for j in range(cols):
+            ps_tuples = decision_tree.PrefixSum(temp.get_column(j))
+            for i in range(rows):
+                temp[i][j] = ps_tuples[i]
+        
+        # temp.sort((cols + 1,))
+        reveal_ids = types.Array.create_from(temp.get_column(cols + 1))
+        reveal_sort(reveal_ids, temp)
+
+        sample = program.sint.Matrix(len(selids), cols - 1)
+        for i in range(len(selids)):
+            for j in range(cols - 1):
+                sample[i][j] = temp[i + self.nrows][j]
+            selids[i] = selids[i] - temp[i + self.nrows][cols - 1]
+
+        return selids, sample
+
+
+
+def SOBJ(R, rkid, S, skid, samplesize):
+    S.get_start_id(skid)
+
+    R.update_weight(rkid, S, skid)
+    total_size = R.get_start_id_with_size()
+
+    sample_ids = program.sint.Array(samplesize)
+    for i in range(samplesize):
+        sample_ids[i] = program.sint(i)
+        # sample_ids[i] = program.sint( rand() % total_size)
+    
+    sample_ids, sample_R = R.get_samples(sample_ids, [j for j in range(R.ncols)])
+    sample_ids, sample_S = S.get_samples_from_group(sample_R.get_column(rkid), sample_ids, [j for j in range(S.ncols)], skid)
+    sample = sample_R.concat_columns(sample_S)
+
+    return sample
+
+
+def SOLJ(Rs, joinkeys, samplesize):
+    nrels = len(Rs)
+    for i in range(nrels-1, -1, -1):
+        if (i == nrels - 1):
+            Rs[i].get_start_id(joinkeys[i-1][1])
+        else:
+            Rs[i].update_weight(joinkeys[i][0], Rs[i+1], joinkeys[i][1])
+            if i == 0:
+                total_size = Rs[i].get_start_id_with_size()
+            else:
+                Rs[i].get_start_id(joinkeys[i-1][1])
+        # Rs[i].reveal([], "relation %s after weight update" % i)
+
+    sample_ids = program.sint.Array(samplesize)
+    for i in range(samplesize):
+        sample_ids[i] = program.sint(i)
+        # sample_ids[i] = program.sint( rand() % total_size)
+
+    sample_ = [None] * nrels
+    for i in range(nrels):
+        if i == 0:
+            sample_ids, sample_[i] = Rs[i].get_samples(sample_ids, [j for j in range(Rs[i].ncols)])
+        else:
+            sample_ids, sample_[i] = Rs[i].get_samples_from_group(sample_[i-1].get_column(joinkeys[i-1][0]), sample_ids, [j for j in range(Rs[i].ncols)], joinkeys[i-1][1])
+        # Reveal(sample_ids, "after select %s" % i)
+        # Reveal(sample_[i], "relation %s sample" % i)
+
+    sample = sample_[0]
+    for i in range(1, nrels):
+        sample = sample.concat_columns(sample_[i])
+    
+    return sample
+
+
+def take_columns(mat, take_ids):
+    res = program.sint.Matrix(len(mat), len(take_ids))
+    for i in range(len(mat)):
+        for j in range(len(take_ids)):
+            res[i][j] = mat[i][take_ids[j]]
+    return res
+
+
+def SOTJ(Rs, joinkeys, samplesize):
+
+    Rs[1].get_start_id(joinkeys[0][1])
+    Rs[2].get_start_id(joinkeys[1][1])
+
+    weights = Rs[0].update_weight(joinkeys[1][0], Rs[2], joinkeys[1][1])
+    Rs[0].update_weight(joinkeys[0][0], Rs[1], joinkeys[0][1])
+
+    total_size = Rs[0].get_start_id_with_size()
+
+    # Rs[0].reveal([], "relation 0 after weight update")
+    # Rs[1].reveal([], "relation 1 after weight update")
+    # Rs[2].reveal([], "relation 2 after weight update")
+
+    # print_ln("%s", total_size)
+    
+    sample_ids = program.sint.Array(samplesize)
+    for i in range(samplesize):
+        sample_ids[i] = program.sint(i)
+        # sample_ids[i] = program.sint( rand() % total_size)
+    
+    # Rs[0].table[:][Rs[0].wid] = weights[:]
+    for i in range(Rs[0].nrows):
+        Rs[0].table[i][Rs[0].wid] = weights[i]
+    sample_ids, sample = Rs[0].get_samples(sample_ids, [j for j in range(Rs[0].ncols)] + [Rs[0].wid])
+
+    weights_R2 = sample.get_column(len(sample[0]) - 1)
+    sample_ids_R1 = program.sint.Array(samplesize)
+    sample_ids_R2 = program.sint.Array(samplesize)
+
+    for i in range(samplesize):
+        sample_ids_R1[i] = sample_ids[i].int_div(weights_R2[i], 31)
+        sample_ids_R2[i] = sample_ids[i].int_mod(weights_R2[i], 31)
+    
+    # Reveal(sample_ids, "sample ids")
+    # Reveal(weights_R1, "weights R1")
+    # Reveal(sample_ids_R1, "sample ids R1")
+    # Reveal(sample_ids_R2, "sample ids R2")
+
+    sample_ids, sample_R1 = Rs[1].get_samples_from_group(sample.get_column(joinkeys[0][0]), sample_ids_R1, [j for j in range(Rs[1].ncols)], joinkeys[0][1])
+    sample_ids, sample_R2 = Rs[2].get_samples_from_group(sample.get_column(joinkeys[1][0]), sample_ids_R2, [j for j in range(Rs[2].ncols)], joinkeys[1][1])
+
+    sample = take_columns(sample, [j for j in range(Rs[0].ncols)]).concat_columns(sample_R1).concat_columns(sample_R2)
+
+    return sample
+
+
+def SOSJ(Rs, joinkeys, samplesize):
+
+    Rs[2].get_start_id(joinkeys[1][1])
+    Rs[3].get_start_id(joinkeys[2][1])
+
+    weights = Rs[1].update_weight(joinkeys[2][0], Rs[3], joinkeys[2][1])
+    Rs[1].update_weight(joinkeys[1][0], Rs[2], joinkeys[1][1])
+    Rs[1].get_start_id(joinkeys[0][1])
+
+    Rs[0].update_weight(joinkeys[0][0], Rs[1], joinkeys[0][1])
+    total_size = Rs[0].get_start_id_with_size()
+
+    Rs[0].reveal([], "relation 0 after weight update")
+    Rs[1].reveal([], "relation 1 after weight update")
+    Rs[2].reveal([], "relation 2 after weight update")
+    Rs[3].reveal([], "relation 3 after weight update")
+    print_ln("%s", total_size)
+    
+    sample_ids = program.sint.Array(samplesize)
+    for i in range(samplesize):
+        sample_ids[i] = program.sint(i)
+        # sample_ids[i] = program.sint( rand() % total_size)
+    
+    sample_ids, sample = Rs[0].get_samples(sample_ids, [j for j in range(Rs[0].ncols)])
+    # Reveal(sample_ids, "after select 0")
+    # Reveal(sample, "after select 0")
+
+    # Rs[1].table[:][Rs[1].wid] = weights[:]
+    for i in range(Rs[1].nrows):
+        Rs[1].table[i][Rs[1].wid] = weights[i]
+    sample_ids, sample_R1 = Rs[1].get_samples_from_group(sample.get_column(joinkeys[0][0]), sample_ids, [j for j in range(Rs[1].ncols)] + [Rs[1].wid], joinkeys[0][1])
+    # Reveal(sample_ids, "after select 1")
+    # Reveal(sample_R1, "after select 1")
+
+    weights_R3 = sample_R1.get_column(len(sample_R1[0]) - 1)
+    sample_ids_R2 = program.sint.Array(samplesize)
+    sample_ids_R3 = program.sint.Array(samplesize)
+
+    for i in range(samplesize):
+        sample_ids_R2[i] = sample_ids[i].int_div(weights_R3[i], 31)
+        sample_ids_R3[i] = sample_ids[i].int_mod(weights_R3[i], 31)
+    
+    # Reveal(sample_ids, "sample ids")
+    # Reveal(weights_R1, "weights R1")
+    # Reveal(sample_ids_R1, "sample ids R1")
+    # Reveal(sample_ids_R2, "sample ids R2")
+
+    sample_ids, sample_R2 = Rs[2].get_samples_from_group(sample_R1.get_column(joinkeys[1][0]), sample_ids_R2, [j for j in range(Rs[2].ncols)], joinkeys[1][1])
+    sample_ids, sample_R3 = Rs[3].get_samples_from_group(sample_R1.get_column(joinkeys[2][0]), sample_ids_R3, [j for j in range(Rs[3].ncols)], joinkeys[2][1])
+
+    sample = sample.concat_columns(take_columns(sample_R1, [j for j in range(Rs[1].ncols)])).concat_columns(sample_R2).concat_columns(sample_R3)
+
+    return sample
+
+
+import json
+import csv
+
+def loaddata(filename):
+    table = []
+    if filename == "congress":
+        import json
+        file = open("./data/congress_network/congress_network_data.json")
+        data = json.load(file)
+        val = data[0]['outList']
+        for i in range(len(val)):
+            for j in val[i]:
+                table.append([i, j])
+        print ("load data %dX%d" % (len(table), len(table[0])))
+    elif filename == "alpha":
+        file = open("./data/soc-sign-bitcoinalpha.csv")
+        csv_reader = csv.reader(file)
+        for row in csv_reader:
+            table.append([int(row[0]), int(row[1])])
+    return table
+
+def Line3(filename):
+    data = loaddata(filename)
+    A = Relation(len(data), len(data[0]))
+    B = Relation(len(data), len(data[0]))
+    C = Relation(len(data), len(data[0]))
+    A.load_data(data)
+    B.load_data(data)
+    C.load_data(data)
+
+    sample = SOLJ([A, B, C], [[1, 0], [1, 0]], 1024)
+
+# Line2("congress")
+Line3("alpha")
